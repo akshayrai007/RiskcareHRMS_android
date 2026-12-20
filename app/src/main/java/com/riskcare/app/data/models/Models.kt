@@ -228,6 +228,25 @@ data class RegularizationItem(
     @SerializedName("regularization_manager_actioned_at") val managerActionedAt: String? = null
 ) : Parcelable
 
+data class RegularizeDateItem(
+    val date: String,
+    val status: String,
+    @SerializedName("punch_in") val punchIn: String? = null,
+    @SerializedName("punch_out") val punchOut: String? = null,
+    @SerializedName("reg_status") val regStatus: String? = null
+)
+
+data class BulkRegularizeDateEntry(
+    val date: String,
+    @SerializedName("punch_in") val punchIn: String? = null,
+    @SerializedName("punch_out") val punchOut: String? = null
+)
+
+data class BulkRegularizeRequest(
+    val dates: List<BulkRegularizeDateEntry>,
+    val reason: String
+)
+
 data class TeamTodayRecord(
     @SerializedName("employee_id") val employeeId: Int? = null,
     @SerializedName("employee_name") val employeeName: String? = null,

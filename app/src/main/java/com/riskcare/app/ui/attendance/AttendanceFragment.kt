@@ -1523,7 +1523,7 @@ class RegularizationFragment : Fragment() {
         val btnApply = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonStyle).apply { text = "＋  Request Regularization"; textSize = 14f; setBackgroundColor(ctx.getColor(R.color.primary)); layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (48*dp).toInt()).also { it.bottomMargin = (12*dp).toInt() } }; root.addView(btnApply)
         val rv = RecyclerView(ctx).apply { layoutManager = LinearLayoutManager(ctx) }; root.addView(rv)
         fun load() { lifecycleScope.launch { try { val res = RetrofitClient.instance.getRegularizations(); rv.adapter = RegularizationAdapter(res.body()?.data ?: emptyList()) { load() } } catch (_: Exception) {} } }
-        btnApply.setOnClickListener { RegularizeBottomSheet { load() }.show(childFragmentManager, "reg") }; load(); return root
+        btnApply.setOnClickListener { BatchRegularizeBottomSheet { load() }.show(childFragmentManager, "reg") }; load(); return root
     }
 }
 
@@ -1603,17 +1603,296 @@ class ODWFHFragment : Fragment() {
 }
 
 // ── BOTTOM SHEETS ─────────────────────────────────────────────────────────────
-class RegularizeBottomSheet(private val onSuccess: () -> Unit) : BottomSheetDialogFragment() {
+class BatchRegularizeBottomSheet(private val onSuccess: () -> Unit) : BottomSheetDialogFragment() {
+    private var regDates: List<RegularizeDateItem> = emptyList()
+    private val checkedSet = mutableSetOf<Int>()
+    private val punchInEdits  = mutableMapOf<Int, String>()
+    private val punchOutEdits = mutableMapOf<Int, String>()
+
     override fun onCreateView(i: LayoutInflater, c: ViewGroup?, s: Bundle?): View {
-        val ctx = requireContext(); val dp = ctx.resources.displayMetrics.density; val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; setPadding((20*dp).toInt(), (20*dp).toInt(), (20*dp).toInt(), (20*dp).toInt()) }
-        fun tv(t: String) = TextView(ctx).apply { text = t; textSize = 14f; setPadding(0, 0, 0, (4*dp).toInt()) }
-        fun et(hint: String) = EditText(ctx).apply { this.hint = hint; setPadding((8*dp).toInt(), (8*dp).toInt(), (8*dp).toInt(), (8*dp).toInt()); setBackgroundColor(ctx.getColor(R.color.background)) }
-        root.addView(TextView(ctx).apply { text = "Request Regularization"; textSize = 18f; setTypeface(null, android.graphics.Typeface.BOLD); setPadding(0,0,0,(16*dp).toInt()) })
-        val cal = Calendar.getInstance(); var selectedDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(cal.time); val tvDate = tv("Date: $selectedDate").also { root.addView(it) }; root.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { text = "Select Date"; setOnClickListener { DatePickerDialog(ctx, { _, y, m, d -> selectedDate = String.format("%04d-%02d-%02d", y, m+1, d); tvDate.text = "Date: $selectedDate" }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show() } })
-        var punchIn = ""; var punchOut = ""; val tvPI = tv("Punch In: --:--"); root.addView(tvPI); root.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { text = "Set Punch In"; setOnClickListener { TimePickerDialog(ctx, { _, h, m -> punchIn = String.format("%02d:%02d", h, m); tvPI.text = "Punch In: $punchIn" }, 9, 0, true).show() } })
-        val tvPO = tv("Punch Out: --:--"); root.addView(tvPO); root.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply { text = "Set Punch Out"; setOnClickListener { TimePickerDialog(ctx, { _, h, m -> punchOut = String.format("%02d:%02d", h, m); tvPO.text = "Punch Out: $punchOut" }, 18, 0, true).show() } })
-        val etReason = et("Reason *"); root.addView(etReason); val progress = ProgressBar(ctx); progress.visibility = View.GONE; root.addView(progress)
-        root.addView(MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonStyle).apply { text = "Submit"; setBackgroundColor(ctx.getColor(R.color.primary)); setOnClickListener { val reason = etReason.text.toString().trim(); if (reason.isEmpty()) { toast("Enter reason"); return@setOnClickListener }; progress.visibility = View.VISIBLE; isEnabled = false; lifecycleScope.launch { try { val res = RetrofitClient.instance.requestRegularization(RegularizationRequest(selectedDate, punchIn.ifEmpty { null }, punchOut.ifEmpty { null }, reason)); if (res.isSuccessful && res.body()?.success == true) { toast("Request submitted"); onSuccess(); dismiss() } else toast(res.body()?.message ?: "Failed") } catch (_: Exception) { toast("Network error") } finally { progress.visibility = View.GONE; isEnabled = true } } } })
+        val ctx = requireContext(); val dp = ctx.resources.displayMetrics.density
+        val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; setPadding((20*dp).toInt(), (16*dp).toInt(), (20*dp).toInt(), (20*dp).toInt()) }
+
+        // Header
+        val header = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((0*dp).toInt(), 0, 0, (12*dp).toInt())
+        }
+        header.addView(TextView(ctx).apply {
+            text = "📋 Batch Regularization"; textSize = 18f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ctx.getColor(R.color.text_primary))
+        })
+        header.addView(TextView(ctx).apply {
+            text = "Select dates to regularize — punch-in is locked for late/MPO"
+            textSize = 12f; setTextColor(ctx.getColor(R.color.text_secondary))
+            setPadding(0, (4*dp).toInt(), 0, 0)
+        })
+        root.addView(header)
+
+        // Month/Year picker
+        val cal = Calendar.getInstance()
+        var selMonth = cal.get(Calendar.MONTH) + 1
+        var selYear = cal.get(Calendar.YEAR)
+        val months = arrayOf("Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec")
+        val years = (cal.get(Calendar.YEAR) downTo cal.get(Calendar.YEAR)-1).map { it.toString() }.toTypedArray()
+        val filterRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, (12*dp).toInt()) }
+        val spMonth = Spinner(ctx).apply { adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, months); setSelection(cal.get(Calendar.MONTH)); layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
+        val spYear = Spinner(ctx).apply { adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item, years); layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).also { it.marginStart = (8*dp).toInt() } }
+        filterRow.addView(spMonth); filterRow.addView(spYear)
+        root.addView(filterRow)
+
+        // Status count row
+        val tvStatus = TextView(ctx).apply { textSize = 12f; setTextColor(ctx.getColor(R.color.text_secondary)); setPadding(0, 0, 0, (8*dp).toInt()) }
+        root.addView(tvStatus)
+
+        // Select All checkbox
+        val cbAll = CheckBox(ctx).apply { text = "Select All"; textSize = 13f; setTextColor(ctx.getColor(R.color.text_primary)); setPadding(0, 0, 0, (4*dp).toInt()) }
+        root.addView(cbAll)
+
+        // Date cards container inside a scrollview
+        val cardsContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(ctx).apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f) }
+        scroll.addView(cardsContainer)
+        root.addView(scroll)
+
+        // Reason
+        root.addView(TextView(ctx).apply {
+            text = "REASON *"; textSize = 11f; setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ctx.getColor(R.color.text_secondary)); setPadding(0, (12*dp).toInt(), 0, (4*dp).toInt())
+        })
+        val etReason = EditText(ctx).apply {
+            hint = "e.g. Forgot to punch out, system issue..."
+            minLines = 2; setBackgroundColor(ctx.getColor(R.color.background))
+            setPadding((10*dp).toInt(), (10*dp).toInt(), (10*dp).toInt(), (10*dp).toInt())
+        }
+        root.addView(etReason)
+
+        // Submit button
+        val progress = ProgressBar(ctx).apply { visibility = View.GONE }
+        root.addView(progress)
+        val btnSubmit = MaterialButton(ctx, null, com.google.android.material.R.attr.materialButtonStyle).apply {
+            text = "Submit Regularization (0)"; setBackgroundColor(ctx.getColor(R.color.primary))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (52*dp).toInt()).also { it.topMargin = (8*dp).toInt() }
+        }
+        root.addView(btnSubmit)
+
+        fun updateSubmitCount() {
+            btnSubmit.text = "Submit Regularization (${checkedSet.size})"
+            btnSubmit.isEnabled = checkedSet.isNotEmpty()
+        }
+
+        fun statusLabel(s: String) = when(s) {
+            "missing_punch_out" -> "Missing Punch Out"
+            "late" -> "Late"
+            "absent" -> "Absent"
+            "half-day" -> "Half Day"
+            else -> s.replaceFirstChar { it.uppercase() }
+        }
+        fun statusColor(s: String) = when(s) {
+            "missing_punch_out" -> "#ec4899"
+            "late" -> "#eab308"
+            "absent" -> "#dc2626"
+            "half-day" -> "#2563eb"
+            else -> "#6b7280"
+        }
+
+        fun buildCards() {
+            cardsContainer.removeAllViews()
+            checkedSet.clear(); punchInEdits.clear(); punchOutEdits.clear()
+            if (regDates.isEmpty()) {
+                cardsContainer.addView(TextView(ctx).apply {
+                    text = "✅ No dates need regularization for this month"
+                    textSize = 14f; gravity = android.view.Gravity.CENTER
+                    setPadding(0, (40*dp).toInt(), 0, (40*dp).toInt())
+                    setTextColor(ctx.getColor(R.color.text_secondary))
+                })
+                tvStatus.text = "0 dates"
+                updateSubmitCount()
+                return
+            }
+            tvStatus.text = "${regDates.size} dates need regularization"
+
+            regDates.forEachIndexed { idx, d ->
+                val lockPunchIn = d.punchIn != null && (d.status == "missing_punch_out" || d.status == "late")
+                val punchInVal = d.punchIn ?: "10:00"
+                val punchOutVal = d.punchOut ?: "18:30"
+                punchInEdits[idx] = punchInVal
+                punchOutEdits[idx] = punchOutVal
+
+                val card = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(android.graphics.Color.WHITE); cornerRadius = 12*dp
+                        setStroke((1*dp).toInt(), 0xFFe5e7eb.toInt())
+                    }
+                    setPadding((12*dp).toInt(), (10*dp).toInt(), (12*dp).toInt(), (10*dp).toInt())
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).also { it.bottomMargin = (8*dp).toInt() }
+                }
+
+                // Top row: checkbox + date + status pill
+                val topRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+                val cb = CheckBox(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).also { it.marginEnd = (8*dp).toInt() }
+                }
+                cb.setOnCheckedChangeListener { _, checked ->
+                    if (checked) checkedSet.add(idx) else checkedSet.remove(idx)
+                    updateSubmitCount()
+                }
+                // cb tag unused, individual listener re-set on Select All
+                topRow.addView(cb)
+                topRow.addView(TextView(ctx).apply {
+                    text = d.date.toDisplayDate(); textSize = 14f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(ctx.getColor(R.color.text_primary))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                topRow.addView(TextView(ctx).apply {
+                    text = statusLabel(d.status); textSize = 11f
+                    setTextColor(android.graphics.Color.WHITE); setTypeface(null, android.graphics.Typeface.BOLD)
+                    setPadding((8*dp).toInt(), (3*dp).toInt(), (8*dp).toInt(), (3*dp).toInt())
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(android.graphics.Color.parseColor(statusColor(d.status)))
+                        cornerRadius = 10*dp
+                    }
+                })
+                card.addView(topRow)
+
+                // Time row: Punch In + Punch Out
+                val timeRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding((36*dp).toInt(), (8*dp).toInt(), 0, 0)
+                }
+                // Punch In
+                val piCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
+                piCol.addView(TextView(ctx).apply {
+                    text = if (lockPunchIn) "🔒 Punch In" else "Punch In"
+                    textSize = 10f; setTextColor(ctx.getColor(R.color.text_secondary))
+                })
+                val tvPIn = TextView(ctx).apply {
+                    text = punchInVal; textSize = 14f; setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(if (lockPunchIn) ctx.getColor(R.color.text_hint) else ctx.getColor(R.color.text_primary))
+                    setPadding((8*dp).toInt(), (6*dp).toInt(), (8*dp).toInt(), (6*dp).toInt())
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        cornerRadius = 8*dp; setColor(if (lockPunchIn) 0xFFF1F5F9.toInt() else android.graphics.Color.WHITE)
+                        setStroke((1*dp).toInt(), if (lockPunchIn) 0xFFcbd5e1.toInt() else ctx.getColor(R.color.primary))
+                    }
+                }
+                if (!lockPunchIn) {
+                    tvPIn.setOnClickListener {
+                        val parts = punchInEdits[idx]!!.split(":")
+                        TimePickerDialog(ctx, { _, h, m ->
+                            val t = String.format("%02d:%02d", h, m)
+                            punchInEdits[idx] = t; tvPIn.text = t
+                        }, parts[0].toInt(), parts[1].toInt(), true).show()
+                    }
+                }
+                piCol.addView(tvPIn)
+                timeRow.addView(piCol)
+
+                timeRow.addView(View(ctx).apply { layoutParams = LinearLayout.LayoutParams((12*dp).toInt(), 0) })
+
+                // Punch Out
+                val poCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
+                poCol.addView(TextView(ctx).apply { text = "Punch Out"; textSize = 10f; setTextColor(ctx.getColor(R.color.text_secondary)) })
+                val tvPOut = TextView(ctx).apply {
+                    text = punchOutVal; textSize = 14f; setTypeface(null, android.graphics.Typeface.BOLD)
+                    setTextColor(ctx.getColor(R.color.text_primary))
+                    setPadding((8*dp).toInt(), (6*dp).toInt(), (8*dp).toInt(), (6*dp).toInt())
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        cornerRadius = 8*dp; setColor(android.graphics.Color.WHITE)
+                        setStroke((1*dp).toInt(), ctx.getColor(R.color.primary))
+                    }
+                }
+                tvPOut.setOnClickListener {
+                    val parts = punchOutEdits[idx]!!.split(":")
+                    TimePickerDialog(ctx, { _, h, m ->
+                        val t = String.format("%02d:%02d", h, m)
+                        punchOutEdits[idx] = t; tvPOut.text = t
+                    }, parts[0].toInt(), parts[1].toInt(), true).show()
+                }
+                poCol.addView(tvPOut)
+                timeRow.addView(poCol)
+                card.addView(timeRow)
+                cardsContainer.addView(card)
+            }
+            updateSubmitCount()
+        }
+
+        fun loadDates() {
+            tvStatus.text = "Loading..."
+            cardsContainer.removeAllViews()
+            cardsContainer.addView(ProgressBar(ctx).apply { layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).also { (it as LinearLayout.LayoutParams).gravity = android.view.Gravity.CENTER } })
+            lifecycleScope.launch {
+                try {
+                    val res = RetrofitClient.instance.getMyRegularizeDates(selMonth, selYear)
+                    regDates = if (res.isSuccessful) res.body()?.data ?: emptyList() else emptyList()
+                } catch (_: Exception) { regDates = emptyList() }
+                buildCards()
+            }
+        }
+
+        // Spinner listeners
+        var spinnerInit = false
+        val spinnerListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(a: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                if (!spinnerInit) return
+                selMonth = spMonth.selectedItemPosition + 1
+                selYear = years[spYear.selectedItemPosition].toInt()
+                loadDates()
+            }
+            override fun onNothingSelected(a: AdapterView<*>?) {}
+        }
+        spMonth.onItemSelectedListener = spinnerListener
+        spYear.onItemSelectedListener = spinnerListener
+        spinnerInit = true
+
+        cbAll.setOnCheckedChangeListener { _, checked ->
+            regDates.indices.forEach { i ->
+                if (checked) checkedSet.add(i) else checkedSet.remove(i)
+            }
+            updateSubmitCount()
+            for (i in 0 until cardsContainer.childCount) {
+                val c = cardsContainer.getChildAt(i) as? LinearLayout ?: continue
+                val r = c.getChildAt(0) as? LinearLayout ?: continue
+                val chk = r.getChildAt(0) as? CheckBox ?: continue
+                chk.setOnCheckedChangeListener(null)
+                chk.isChecked = checked
+                // re-attach individual listener
+                chk.setOnCheckedChangeListener { _, ch ->
+                    val idx2 = i
+                    if (ch) checkedSet.add(idx2) else checkedSet.remove(idx2)
+                    updateSubmitCount()
+                }
+            }
+        }
+
+        btnSubmit.setOnClickListener {
+            val reason = etReason.text.toString().trim()
+            if (reason.isEmpty()) { toast("Enter a reason"); return@setOnClickListener }
+            if (checkedSet.isEmpty()) { toast("Select at least one date"); return@setOnClickListener }
+            progress.visibility = View.VISIBLE; btnSubmit.isEnabled = false
+            val entries = checkedSet.sorted().map { idx ->
+                val d = regDates[idx]
+                BulkRegularizeDateEntry(
+                    date = d.date,
+                    punchIn = punchInEdits[idx],
+                    punchOut = punchOutEdits[idx]
+                )
+            }
+            lifecycleScope.launch {
+                try {
+                    val res = RetrofitClient.instance.bulkRegularize(BulkRegularizeRequest(entries, reason))
+                    if (res.isSuccessful && res.body()?.success == true) {
+                        toast("✅ ${res.body()?.message ?: "Regularization submitted for ${entries.size} dates"}")
+                        onSuccess(); dismiss()
+                    } else toast(res.body()?.message ?: "Failed")
+                } catch (_: Exception) { toast("Network error") }
+                finally { progress.visibility = View.GONE; btnSubmit.isEnabled = true }
+            }
+        }
+
+        loadDates()
         return root
     }
 }
