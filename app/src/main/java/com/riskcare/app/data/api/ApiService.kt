@@ -139,6 +139,12 @@ interface ApiService {
     @POST("attendance/regularize")
     suspend fun requestRegularization(@Body request: RegularizationRequest): Response<ApiResponse<Unit>>
 
+    @GET("attendance/my-regularize-dates")
+    suspend fun getMyRegularizeDates(@Query("month") month: Int, @Query("year") year: Int): Response<ApiResponse<List<RegularizeDateItem>>>
+
+    @POST("attendance/bulk-regularize")
+    suspend fun bulkRegularize(@Body request: BulkRegularizeRequest): Response<ApiResponse<Unit>>
+
     @POST("attendance/regularize/action")
     suspend fun actionRegularization(@Body body: Map<String, @JvmSuppressWildcards Any>): Response<ApiResponse<Unit>>
 
